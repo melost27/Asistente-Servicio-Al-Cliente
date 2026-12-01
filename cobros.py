@@ -48,6 +48,7 @@ def parse_rows(values: list[list[str]]) -> list[dict]:
     c_monto = col("monto proximo pago")
     c_estado = col("estado")
     c_notas = col("notas")
+    c_dias = col("dias para cobrar")
     rows = []
     for r in values[1:]:
         get = lambda i: (r[i].strip() if i is not None and i < len(r) and r[i] else "")  # noqa: E731
@@ -61,6 +62,7 @@ def parse_rows(values: list[list[str]]) -> list[dict]:
             "monto": get(c_monto),
             "estado": _norm(get(c_estado)),
             "notas": get(c_notas),
+            "dias": int(get(c_dias)) if re.fullmatch(r"-?\d+", get(c_dias) or "") else None,
         })
     return rows
 
@@ -134,6 +136,31 @@ def payment_status(matches: list[tuple[dict, bool]] | None) -> dict:
         "en_cobros": ", ".join(names),
         "seguro": sure,
     }
+
+
+def cobros_summary(rows: list[dict]) -> dict:
+    """Todos los clientes de la hoja Cobros (no solo los de la Dispute List), agrupados para cobrar."""
+    owe = [r for r in rows if (r["saldo"] or 0) > 0 or r["estado"] in DEBE]
+    hoy = [r for r in owe if r["dias"] == 0 and r["estado"] not in ("pagado",)]
+    semana = [r for r in owe if r["estado"] == "esta semana" and r not in hoy]
+    atrasados = sorted([r for r in owe if r["estado"] == "atrasado"], key=lambda r: r["dias"] if r["dias"] is not None else 0)
+    verificar = [r for r in owe if r["estado"] in ("verificar", "sin fecha")]
+    return {"hoy": hoy, "semana": semana, "atrasados": atrasados, "verificar": verificar}
+
+
+def row_text(r: dict) -> str:
+    parts = [r["name"].strip()]
+    if r.get("monto"):
+        parts.append(f"toca {r['monto']}")
+    if r.get("saldo"):
+        parts.append(f"saldo {money(r['saldo'])}")
+    if r.get("proximo"):
+        parts.append(f"fecha {r['proximo']}")
+    if r.get("dias") is not None and r["dias"] < 0:
+        parts.append(f"{-r['dias']} días tarde")
+    if r.get("notas"):
+        parts.append(f"nota: {r['notas'][:80]}")
+    return " · ".join(parts)
 
 
 def money(v: float | None) -> str:

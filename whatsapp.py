@@ -60,6 +60,15 @@ class WhatsApp:
             log.warning("No pude mandar WhatsApp a Luis: %s", e)
             return False
 
+    async def download(self, url: str) -> bytes:
+        """Descarga un audio que Luis mandó por WhatsApp (Twilio pide usuario y clave)."""
+        import aiohttp
+        auth = aiohttp.BasicAuth(self.sid, self.token)
+        async with aiohttp.ClientSession() as s:
+            async with s.get(url, auth=auth, timeout=aiohttp.ClientTimeout(total=60)) as r:
+                r.raise_for_status()
+                return await r.read()
+
     def is_valid(self, url: str, params: dict, signature: str) -> bool:
         from twilio.request_validator import RequestValidator
         return RequestValidator(self.token).validate(url, params, signature or "")
@@ -82,9 +91,15 @@ class WhatsApp:
                 log.warning("WhatsApp: mensaje de un número que no es el de Luis, ignorado")
                 return web.Response(text="<Response/>", content_type="text/xml")
             body = (params.get("Body") or "").strip()
-            if body:
-                # Responder rápido a Twilio y contestar después (la IA puede tardar)
-                asyncio.create_task(on_message(body))
+            audio = None
+            for i in range(int(params.get("NumMedia") or 0)):
+                ctype = params.get(f"MediaContentType{i}", "")
+                if ctype.startswith("audio/"):
+                    audio = (params.get(f"MediaUrl{i}", ""), ctype)
+                    break
+            if body or audio:
+                # Responder rápido a Twilio y contestar después (la IA y el audio pueden tardar)
+                asyncio.create_task(on_message(body, audio))
             return web.Response(text="<Response/>", content_type="text/xml")
 
         async def health(_):

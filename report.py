@@ -122,7 +122,7 @@ def morning_report(tasks: list[dict], today: date, daily_calls: int, changes: di
                    owing_worked: list[dict] | None = None, resolved_7d: int | None = None,
                    pending_subs: list[dict] | None = None, refresh_due: list[str] | None = None,
                    payments: list[dict] | None = None, sent_yellow: list[dict] | None = None,
-                   sent_green: list[str] | None = None) -> list[dict]:
+                   sent_green: list[str] | None = None, cobros_all: dict | None = None) -> list[dict]:
     """Reporte corto de la mañana: solo lo de hoy, agrupado por qué hacer."""
     queue = call_queue(tasks, today, focus)
     today_list = queue if daily_calls <= 0 else queue[:daily_calls]
@@ -176,6 +176,19 @@ def morning_report(tasks: list[dict], today: date, daily_calls: int, changes: di
         if bad:
             extra.append("❌ **Pagos que NO pasaron. Llámalos hoy:** " + ", ".join(
                 f"{p['name']} {p.get('monto') or ''} ({p.get('metodo') or '?'})".replace("  ", " ") for p in bad))
+    if cobros_all and (cobros_all["hoy"] or cobros_all["atrasados"] or cobros_all["semana"]):
+        from cobros import money as _m
+        nm = lambda rs: ", ".join(  # noqa: E731
+            f"{x['name'].strip()} ({x.get('monto') or _m(x.get('saldo'))})" for x in rs)
+        parts = ["💵 **Cobros de la hoja (todos los clientes):**"]
+        if cobros_all["hoy"]:
+            parts.append(f"• **Toca cobrar hoy:** {nm(cobros_all['hoy'])}")
+        if cobros_all["semana"]:
+            parts.append(f"• **Esta semana:** {nm(cobros_all['semana'])}")
+        if cobros_all["atrasados"]:
+            parts.append(f"• **Atrasados ({len(cobros_all['atrasados'])}):** {nm(cobros_all['atrasados'][:8])}"
+                         + (" y más (pídeme *cobros atrasados*)" if len(cobros_all["atrasados"]) > 8 else ""))
+        extra.append("\n".join(parts))
     if refresh_due:
         extra.append("🔄 **Refresh: sácales resultados y entrégaselos** (luego dime qué salió): "
                      + ", ".join(refresh_due))
@@ -294,6 +307,40 @@ def audit_report(assigned_keys: list[str], tasks_by_key: dict[str, dict], events
             "color": C_GREEN,
         })
     return embeds
+
+
+def progress_report(assigned_keys: list[str], tasks_by_key: dict[str, dict], events_today: dict[str, list[dict]],
+                    now_hhmm: str) -> tuple[str, str | None]:
+    """Avance de Angel para Luis (cada 2 horas). Devuelve (texto, hora del último reporte de Angel)."""
+    human = {k: [e for e in evs if e.get("author") not in BOT_AUTHORS | {"Luis", "agente"}]
+             for k, evs in events_today.items() if k != "_equipo"}
+    human = {k: v for k, v in human.items() if v}
+    last = max((e["ts"] for evs in human.values() for e in evs), default=None)
+    res = [evs[-1]["result"] for evs in human.values()]
+    count = lambda *rs: sum(1 for x in res if x in rs)  # noqa: E731
+    reported = len([k for k in assigned_keys if k in human])
+    lines = [f"📈 *Avance de Angel ({now_hhmm} hora RD)*",
+             f"Reportó **{reported} de {len(assigned_keys)}** asignados"
+             + (f" (+{len(human) - reported} fuera de la lista)" if len(human) > reported else "") + "."]
+    det = []
+    if count("resuelto"):
+        det.append(f"✅ listos {count('resuelto')}")
+    if count("pago_recibido", "al_dia_confirmado"):
+        det.append(f"💰 pagaron/al día {count('pago_recibido', 'al_dia_confirmado')}")
+    if count("promesa_pago", "va_a_resolver"):
+        det.append(f"📅 quedaron en fecha {count('promesa_pago', 'va_a_resolver')}")
+    if count("no_contesto", "numero_equivocado", "mensaje_enviado"):
+        det.append(f"📵 no contestaron {count('no_contesto', 'numero_equivocado', 'mensaje_enviado')}")
+    if det:
+        lines.append(" · ".join(det))
+    if last:
+        k_last = next(k for k, evs in human.items() if any(e["ts"] == last for e in evs))
+        e_last = [e for e in human[k_last] if e["ts"] == last][-1]
+        name = (tasks_by_key.get(k_last) or {}).get("name", k_last)
+        lines.append(f"Último reporte: {last[11:16]} ({name}: {RESULT_LABEL.get(e_last['result'], e_last['result'])}).")
+    else:
+        lines.append("⚠️ Todavía no ha reportado nada hoy.")
+    return "\n".join(lines), (last[11:16] if last else None)
 
 
 def closing_report(assigned_keys: list[str], tasks_by_key: dict[str, dict], events_today: dict[str, list[dict]],

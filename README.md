@@ -137,6 +137,38 @@ También se puede pedir con `!semana`.
 
 **Regla de WhatsApp:** el agente solo puede escribirte por su cuenta si tú le escribiste en las últimas 24 horas. Si un aviso no sale por WhatsApp, te llega por mensaje directo de Discord. Para que el resumen del viernes llegue siempre, escríbele algo al agente durante la semana (por ejemplo, "¿cómo va Angel?").
 
+## Recordatorios a cualquier hora
+- Luis o Angel le dicen al agente, por Discord o WhatsApp:
+  - *"recuérdale a Angel en 30 minutos que llame a María"*
+  - *"a las 3:30 dile a Angel que mande el listado"*
+  - *"recuérdame mañana a las 9 revisar los cancelados"*
+
+  El agente lo manda **solo** a esa hora, cualquier día, aunque nadie le escriba. A Angel le llega en el canal y a Luis por WhatsApp o por mensaje directo.
+- *"¿qué recordatorios hay?"* y *"cancela el recordatorio 2"* también funcionan.
+
+## El agente trabaja solo durante el día
+- **Llamadas de seguimiento:** si Angel le dice *"María me dijo que la llame a las 3"*, el agente le escribe a las 3: *"Toca llamar a María ahora, como quedaron"*. Si un cliente **no contesta**, le recuerda volver a intentar unas 2 horas después, siempre que todavía esté en su horario.
+- **Avance para Luis cada 2 horas** (11:00, 1:00 y 3:00, hora RD), por WhatsApp o mensaje directo. Trae:
+  - cuántos clientes reportó Angel de los asignados
+  - cuántos quedaron listos, pagaron, quedaron en fecha o no contestaron
+  - su último reporte
+
+  Si Angel todavía no ha reportado nada, el aviso lo dice.
+- **Toque a Angel:** si lleva 2 horas sin contarle nada al agente, el agente le escribe una vez: *"¿Cómo vas? Tus próximos: …"*. Si Angel está activo, no le escribe.
+
+## Notas de voz (opcional)
+- Si pones la variable `OPENAI_API_KEY`, Angel y Luis le pueden mandar **audios** al agente, por Discord o por WhatsApp.
+- El agente los pasa a texto, muestra *"🎙️ Escuché: …"* y los trata igual que un mensaje escrito.
+- Sin esa llave, el agente avisa que todavía no puede escuchar audios.
+- La llave se saca en https://platform.openai.com/api-keys. Hay que cargar un poco de crédito, y cada minuto de audio cuesta centavos.
+
+## Cobros de todos los clientes
+- Cada mañana, el reporte trae la hoja **Cobros** completa, no solo los clientes de la Dispute List:
+  - a quién le toca pagar **hoy**
+  - quién paga **esta semana**
+  - los **atrasados**
+- Le pueden preguntar: *"¿quién paga esta semana?"*, *"cobros atrasados"*, *"¿cuánto debe María?"*. El agente lee la hoja en ese momento.
+
 ## Para que Luis revise
 Luis le puede preguntar en cualquier momento, por mensaje directo o en el canal: *"¿qué hizo Angel hoy?"* o *"¿qué se hizo el 1 de diciembre?"*. El agente le da cliente por cliente lo que se reportó, a qué hora y quién lo mandó a la disputer.
 

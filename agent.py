@@ -20,12 +20,13 @@ from discord.ext import tasks
 from brain import Brain
 import cobros
 import pagos
+import transcribe
 from whatsapp import WhatsApp
 from doc_reader import GREEN, RED, YELLOW, fetch_document, parse_document
 from playbook import classify
 from triage import triage
-from report import (audit_report, call_queue, chunk_embeds, closing_report, escalated, group_messages,
-                    morning_report, weekly_report)
+from report import (BOT_AUTHORS, audit_report, call_queue, chunk_embeds, closing_report, escalated,
+                    group_messages, morning_report, progress_report, weekly_report)
 from store import Store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -45,9 +46,9 @@ CS_ROLE_ID = env("CS_ROLE_ID")
 LUIS_USER_ID = env("LUIS_USER_ID")
 DOC_ID = env("DISPUTE_DOC_ID", "12VjKSvuhG2PMtrL374PMqeyGQQnJpp6vvhQSddA11VY")
 GOOGLE_JSON = env("GOOGLE_SERVICE_ACCOUNT_JSON", required=True)
-TZ = ZoneInfo(env("TIMEZONE", "America/Chicago"))
+TZ = ZoneInfo(env("TIMEZONE", "America/Santo_Domingo"))  # hora de Angel (República Dominicana)
 # Primera hora = lista del día · las del medio = auditoría · la última (si hay 3 o más) = cierre del día
-REPORT_TIMES = [t.strip() for t in env("REPORT_TIMES", "08:30,13:00,15:00").split(",") if t.strip()]
+REPORT_TIMES = [t.strip() for t in env("REPORT_TIMES", "09:00,13:00,15:45").split(",") if t.strip()]
 WORKDAYS = {int(d) for d in env("WORKDAYS", "0,1,2,3,4").split(",")}  # 0 = lunes
 DAILY_CALLS = int(env("DAILY_CALLS", "20"))  # 0 = todos
 # Qué casos trabaja el agente por ahora (ver playbook.py). Vacío = todos.
@@ -60,7 +61,13 @@ COBROS_TAB = env("COBROS_TAB", "Cobros")
 PAGOS_SHEET_ID = env("PAGOS_SHEET_ID")
 PAGOS_TAB = env("PAGOS_TAB", "Pagos")
 # Resumen semanal para la reunión: "día hora" (0 = lunes … 4 = viernes)
-WEEKLY_REPORT = env("WEEKLY_REPORT", "4 15:00")
+WEEKLY_REPORT = env("WEEKLY_REPORT", "4 16:00")
+# Avance de Angel para Luis, cada 2 horas (hora RD). Vacío = apagado.
+PROGRESS_TIMES = [t.strip() for t in env("PROGRESS_TIMES", "11:00,13:00,15:00").split(",") if t.strip()]
+# Si Angel lleva este tiempo sin reportar nada, el agente le da un toque con sus próximos clientes (0 = nunca)
+NUDGE_AFTER_MIN = int(env("NUDGE_AFTER_MIN", "120"))
+# Si un cliente no contesta, recordarle a Angel volver a llamarlo en N minutos (0 = no)
+RETRY_MINUTES = int(env("RETRY_MINUTES", "120"))
 SENT_YELLOW_DAYS = int(env("SENT_YELLOW_DAYS", "1"))  # al día siguiente, si no salió en verde, avisar
 SIGNUP_LINK = env("IDIQ_SIGNUP_LINK")
 RESPOND_TO_ALL = env("RESPOND_TO_ALL", "true").lower() == "true"
@@ -96,7 +103,7 @@ def luis_mention() -> str:
 # Leer la lista
 # ---------------------------------------------------------------------------
 
-LAST = {"owing_worked": [], "cobros_ok": False, "entries": {}, "sent_green": []}
+LAST = {"owing_worked": [], "cobros_ok": False, "entries": {}, "sent_green": [], "cobros_rows": []}
 
 
 async def refresh() -> dict:
@@ -117,6 +124,8 @@ async def refresh() -> dict:
         except Exception as e:
             log.warning("No pude leer la hoja de Cobros: %s", e)
     LAST["cobros_ok"] = rows is not None
+    if rows is not None:
+        LAST["cobros_rows"] = rows
     confirmed = {e.key: store.paid_confirmed(e.key) for e in red}
     items, owing_worked = triage(entries, cats, rows, confirmed, now().date(), store.cancel_states())
     LAST["owing_worked"] = owing_worked
@@ -235,8 +244,24 @@ async def notify_luis(text: str) -> bool:
     return await dm_luis(text)
 
 
-async def on_luis_whatsapp(body: str):
-    """Luis le escribió al agente por WhatsApp: contestarle ahí mismo."""
+async def on_luis_whatsapp(body: str, audio: tuple | None = None):
+    """Luis le escribió al agente por WhatsApp (texto o nota de voz): contestarle ahí mismo."""
+    heard_prefix = ""
+    if audio:
+        if not transcribe.enabled():
+            await wa.send("🎙️ Todavía no puedo escuchar audios: falta OPENAI_API_KEY en Railway. Escríbemelo, por favor.")
+            return
+        try:
+            data = await wa.download(audio[0])
+            heard = await transcribe.transcribe(data, "audio.ogg", audio[1] or "audio/ogg")
+        except Exception as e:
+            log.exception("Error transcribiendo audio de WhatsApp")
+            await wa.send(f"🎙️ No pude escuchar el audio ({e}). ¿Me lo escribes?")
+            return
+        body = (body + " " + heard).strip()
+        heard_prefix = f"🎙️ Escuché: {heard}\n\n"
+    if not body:
+        return
     n = now()
     store.add_chat("user", body, n)
     turns = []
@@ -253,6 +278,7 @@ async def on_luis_whatsapp(body: str):
         log.exception("Error contestando a Luis por WhatsApp")
         answer = f"Tuve un error: {e}"
     store.add_chat("assistant", answer, now())
+    answer = heard_prefix + answer
     if not await wa.send(answer):
         await dm_luis(answer)
 
@@ -275,6 +301,20 @@ async def announce(text: str):
 
 brain.ask_owner_cb = ask_luis
 brain.entries_cb = lambda: LAST["entries"]
+brain.retry_minutes = RETRY_MINUTES
+brain.day_end = REPORT_TIMES[-1] if REPORT_TIMES else ""
+
+
+async def read_cobros() -> list[dict]:
+    """La hoja Cobros completa, leída en ese momento (si falla, la última que se leyó)."""
+    try:
+        LAST["cobros_rows"] = await asyncio.to_thread(cobros.fetch_rows, COBROS_SHEET_ID, COBROS_TAB, GOOGLE_JSON)
+    except Exception as e:
+        log.warning("No pude leer la hoja de Cobros: %s", e)
+    return LAST["cobros_rows"]
+
+
+brain.cobros_cb = read_cobros
 brain.announce_cb = announce
 
 
@@ -310,7 +350,8 @@ async def send_morning(channel):
                             payments=store.payments_on(today),
                             sent_yellow=[s for s in store.sent_waiting()
                                          if (today - date.fromisoformat(s["sent"])).days >= SENT_YELLOW_DAYS],
-                            sent_green=LAST["sent_green"])
+                            sent_green=LAST["sent_green"],
+                            cobros_all=cobros.cobros_summary(LAST["cobros_rows"]) if LAST["cobros_rows"] else None)
     intro = (f"{role_mention()} Buenos días, Angel. Esta es tu lista de hoy. La meta: sacarlos del rojo para poder "
              f"trabajarlos y darles resultados. Si debe, primero se cobra; si está al día, se activa. Trabaja tranquilo "
              f"y ve contándome; a la 1:00 pm te escribo para ver qué falta.").strip()
@@ -391,14 +432,68 @@ async def send_weekly(channel):
     await notify_luis(f"**{e['title']}**\n{e['description']}")
 
 
+async def send_progress(channel):
+    """Cada 2 horas: le dice a Luis cómo va Angel. Si Angel lleva rato sin reportar, le da un toque."""
+    n = now()
+    today = n.date()
+    assigned = store.assigned(today)
+    if not assigned:
+        return  # todavía no salió la lista del día
+    events = store.events_on(today)
+    by_key = {k: t for k in set(assigned) | set(events) if (t := store.get_task(k))}
+    text, last = progress_report(assigned, by_key, events, n.strftime("%H:%M"))
+    await notify_luis(text)
+    # Toque a Angel solo si lleva rato callado (y no coincide con la auditoría)
+    if NUDGE_AFTER_MIN <= 0 or n.strftime("%H:%M") in REPORT_TIMES:
+        return
+    first_slot = REPORT_TIMES[0] if REPORT_TIMES else "00:00"
+    ref = last or first_slot
+    h, m = map(int, ref.split(":"))
+    quiet_min = (n - n.replace(hour=h, minute=m, second=0, microsecond=0)).total_seconds() / 60
+    if quiet_min < NUDGE_AFTER_MIN:
+        return
+    pending = [by_key[k]["name"] for k in assigned if k in by_key and k not in events][:3]
+    if not pending:
+        return
+    since = f"desde las {last}" if last else "hoy"
+    await channel.send(f"{role_mention()} Angel, ¿cómo vas? No me has contado nada {since}. "
+                       f"Tus próximos: **{', '.join(pending)}**. Cuéntame cómo te va con cada uno y yo lo anoto.".strip())
+
+
+async def send_reminders(channel):
+    """Manda los recordatorios que ya tocan (los programó Luis o Angel hablando con el agente)."""
+    n = now()
+    for r in store.due_reminders(n):
+        if not store.mark_reminder(r["id"], n):
+            continue
+        if r["target"] == "luis":
+            await notify_luis(f"⏰ Recordatorio: {r['message']}")
+        else:
+            who = f" (lo pidió {r['author']})" if r.get("author") and r["author"] not in ("Angel", "agente") else ""
+            await channel.send(f"{role_mention()} ⏰ **Recordatorio**{who}: {r['message']}".strip())
+
+
 @tasks.loop(minutes=1)
 async def scheduler():
     n = now()
-    if n.weekday() not in WORKDAYS:
-        return
     channel = bot.get_channel(CHANNEL_ID)
     if channel is None:
         return
+    try:
+        await send_reminders(channel)
+    except Exception:
+        log.exception("Error mandando recordatorios")
+    if n.weekday() not in WORKDAYS:
+        return
+    for i, hhmm in enumerate(PROGRESS_TIMES):
+        h, m = map(int, hhmm.split(":"))
+        slot = n.replace(hour=h, minute=m, second=0, microsecond=0)
+        if 0 <= (n - slot).total_seconds() / 60 <= 30 and not store.ran(f"avance{i}", n.date()):
+            store.mark_ran(f"avance{i}", n.date())
+            try:
+                await send_progress(channel)
+            except Exception:
+                log.exception("Error mandando el avance")
     try:
         wd, whm = WEEKLY_REPORT.split()
         wh, wm = map(int, whm.split(":"))
@@ -435,14 +530,14 @@ def _msg_text(m: discord.Message) -> str:
     return text.strip()
 
 
-async def build_history(message: discord.Message) -> list[dict]:
+async def build_history(message: discord.Message, override: str | None = None) -> list[dict]:
     raw = [m async for m in message.channel.history(limit=20, before=message)]
     raw.reverse()
     raw.append(message)
     turns: list[dict] = []
     for m in raw:
         role = "assistant" if m.author == bot.user else "user"
-        text = _msg_text(m)
+        text = override if (override is not None and m.id == message.id) else _msg_text(m)
         if not text:
             continue
         if role == "user":
@@ -477,6 +572,27 @@ async def on_message(message: discord.Message):
     if not is_dm and message.channel.id != CHANNEL_ID:
         return
     content = (message.content or "").strip()
+    override = None
+    audios = [x for x in message.attachments if transcribe.is_audio(x.filename, x.content_type)]
+    if audios:
+        if not transcribe.enabled():
+            await message.channel.send("🎙️ Todavía no puedo escuchar audios: falta la llave de transcripción "
+                                       "(OPENAI_API_KEY en Railway). Por ahora escríbemelo, por favor.")
+            return
+        try:
+            async with message.channel.typing():
+                heard = await transcribe.transcribe(await audios[0].read(), audios[0].filename,
+                                                    audios[0].content_type or "audio/ogg")
+        except Exception as e:
+            log.exception("Error transcribiendo audio")
+            await message.channel.send(f"🎙️ No pude escuchar el audio ({e}). ¿Me lo escribes?")
+            return
+        if not heard:
+            await message.channel.send("🎙️ No se escuchó nada en el audio. ¿Me lo repites o me lo escribes?")
+            return
+        await message.channel.send(f"🎙️ *Escuché:* {heard}")
+        content = (content + " " + heard).strip()
+        override = f"(nota de voz) {content}"
     if content.lower().startswith("!reporte"):
         await send_morning(message.channel)
         return
@@ -496,7 +612,7 @@ async def on_message(message: discord.Message):
         return
     async with message.channel.typing():
         try:
-            history = await build_history(message)
+            history = await build_history(message, override)
             answer = await brain.reply(history, message.author.display_name, now(), is_owner)
         except Exception as e:
             log.exception("Error respondiendo")

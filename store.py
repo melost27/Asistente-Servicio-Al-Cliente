@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS luis_chat (
     role    TEXT NOT NULL,       -- user (Luis) / assistant (el agente)
     content TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reminders (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    due     TEXT NOT NULL,       -- fecha y hora (ISO, con zona horaria)
+    target  TEXT NOT NULL,       -- angel / luis
+    message TEXT NOT NULL,
+    author  TEXT,
+    created TEXT,
+    sent    TEXT
+);
 CREATE TABLE IF NOT EXISTS ai_cache (
     text_hash TEXT PRIMARY KEY,
     categories TEXT NOT NULL
@@ -334,6 +343,27 @@ class Store:
     def assignments_between(self, start: date, end: date) -> list[tuple[str, str]]:
         return [(r[0], r[1]) for r in self.db.execute(
             "SELECT day, client_key FROM assignments WHERE day>=? AND day<=?", (start.isoformat(), end.isoformat()))]
+
+    # ------------------------------------------------------------ recordatorios
+    def add_reminder(self, due: datetime, target: str, message: str, author: str, now: datetime) -> int:
+        cur = self.db.execute(
+            "INSERT INTO reminders (due,target,message,author,created) VALUES (?,?,?,?,?)",
+            (due.isoformat(timespec="minutes"), target, message, author, now.isoformat(timespec="minutes")))
+        self.db.commit()
+        return cur.lastrowid
+
+    def due_reminders(self, now: datetime) -> list[dict]:
+        rows = [dict(r) for r in self.db.execute("SELECT * FROM reminders WHERE sent IS NULL ORDER BY due")]
+        return [r for r in rows if datetime.fromisoformat(r["due"]) <= now]
+
+    def pending_reminders(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM reminders WHERE sent IS NULL ORDER BY due")]
+
+    def mark_reminder(self, rid: int, now: datetime, status: str = "") -> bool:
+        cur = self.db.execute("UPDATE reminders SET sent=? WHERE id=? AND sent IS NULL",
+                              (status or now.isoformat(timespec="minutes"), rid))
+        self.db.commit()
+        return cur.rowcount > 0
 
     def all_tasks(self) -> list[dict]:
         return [self._row(r) for r in self.db.execute("SELECT * FROM tasks")]

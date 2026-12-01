@@ -40,6 +40,9 @@ class Brain:
         self.ask_owner_cb = ask_owner_cb    # async (task) -> None : le pregunta a Luis por un cancelado
         self.announce_cb = announce_cb      # async (texto) -> None : avisa en el canal del equipo
         self.entries_cb = None              # () -> {client_key: Entry} : todas las líneas de la Dispute List
+        self.cobros_cb = None               # async () -> filas de la hoja Cobros (todos los clientes)
+        self.retry_minutes = 120            # si no contesta, recordar volver a llamar en N minutos (0 = no)
+        self.day_end = ""                   # "HH:MM": después de esta hora no programa reintentos
 
     def _fill(self, template: str, task: dict, quien: str, today: date, cat=None) -> str:
         ref = date.fromisoformat(task["refresh"]) if task.get("refresh") else None
@@ -54,6 +57,33 @@ class Brain:
     def _script(self, task: dict, quien: str, today: date) -> str:
         cat = BY_KEY[task["categories"][0]]
         return self._fill(cat.script or GENERIC_SCRIPT, task, quien, today, cat)
+
+    def _auto_reminder(self, t: dict, result: str, args: dict, follow: str | None, now: datetime) -> str:
+        """Programa solo el recordatorio para volver a llamar al cliente."""
+        first = t["name"]
+        nota = (args.get("nota") or "").strip()
+        due = None
+        if args.get("hora_seguimiento"):
+            try:
+                h, m = map(int, args["hora_seguimiento"].split(":"))
+                fecha = args.get("fecha_seguimiento")  # solo la fecha que dio Angel; si no, hoy
+                day = date.fromisoformat(fecha) if fecha else now.date()
+                due = datetime(day.year, day.month, day.day, h, m, tzinfo=now.tzinfo)
+                if due <= now:
+                    due += timedelta(days=1)
+            except ValueError:
+                due = None
+            text = f"Toca llamar a **{first}** ahora, como quedaron." + (f" ({nota})" if nota else "")
+        elif result == "no_contesto" and self.retry_minutes:
+            due = now + timedelta(minutes=self.retry_minutes)
+            if self.day_end and due.strftime("%H:%M") > self.day_end:
+                return "No te programo otro intento hoy porque ya casi termina tu día; mañana vuelve a salir."
+            text = f"Vuelve a intentar con **{first}** (no contestó a las {now.strftime('%H:%M')}). Si contesta, cuéntame."
+        if not due:
+            return ""
+        self.store.add_reminder(due, "angel", text, "agente", now)
+        when = due.strftime("%H:%M") if due.date() == now.date() else due.strftime("%d/%m a las %H:%M")
+        return f"⏰ Te recuerdo llamarlo {'a las ' if due.date() == now.date() else 'el '}{when}."
 
     @staticmethod
     def _payment_text(task: dict) -> str:
@@ -160,6 +190,9 @@ class Brain:
                     "nota": {"type": "string", "description": "Lo que dijo el cliente, en pocas palabras"},
                     "fecha_seguimiento": {"type": "string",
                                           "description": "YYYY-MM-DD. Si el cliente prometió una fecha, esa fecha. Opcional."},
+                    "hora_seguimiento": {"type": "string",
+                                         "description": "HH:MM (hora RD) si quedó una hora para volver a llamarlo. "
+                                                        "El agente se lo recuerda a Angel a esa hora."},
                 },
                 "required": ["nombre", "resultado"],
             },
@@ -226,6 +259,44 @@ class Brain:
             "name": "listado_enviado",
             "description": "Marca el listado actual como enviado a la disputer. Úsala cuando Angel diga que ya lo mandó.",
             "input_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "programar_recordatorio",
+            "description": "Programa un mensaje para que el agente lo mande SOLO más tarde (en X minutos o a una hora). "
+                           "Sirve para recordatorios a Angel (en el canal de Discord) o a Luis. Úsala cuando digan "
+                           "'recuérdale a Angel en 30 minutos…', 'a las 3 dile a Angel…', 'recuérdame mañana a las 9…'.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "para": {"type": "string", "enum": ["angel", "luis"]},
+                    "mensaje": {"type": "string", "description": "El recordatorio, ya redactado para quien lo recibe"},
+                    "en_minutos": {"type": "integer", "description": "Dentro de cuántos minutos"},
+                    "fecha_hora": {"type": "string", "description": "'YYYY-MM-DD HH:MM' o solo 'HH:MM' (hora de Angel, RD)"},
+                },
+                "required": ["para", "mensaje"],
+            },
+        },
+        {
+            "name": "ver_recordatorios",
+            "description": "Lista los recordatorios programados que todavía no se han mandado.",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "cancelar_recordatorio",
+            "description": "Cancela un recordatorio programado por su número.",
+            "input_schema": {"type": "object", "properties": {"numero": {"type": "integer"}}, "required": ["numero"]},
+        },
+        {
+            "name": "ver_cobros",
+            "description": "Lee la hoja Cobros completa (TODOS los clientes, no solo los de la Dispute List): a quién le "
+                           "toca pagar hoy, esta semana, quién está atrasado, quién está por verificar, o un cliente.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "filtro": {"type": "string", "enum": ["hoy", "semana", "atrasados", "verificar", "todos"]},
+                    "nombre": {"type": "string", "description": "Opcional: buscar un cliente"},
+                },
+            },
         },
         {
             "name": "registrar_resultados",
@@ -360,6 +431,7 @@ class Brain:
                 rest = [c for c in t["categories"] if c != "cobro"] or ["sin_motivo"]
                 self.store.set_categories(t["client_key"], rest)
             self.store.record(t["client_key"], author, result, args.get("nota", ""), follow, now)
+            reminder_txt = self._auto_reminder(t, result, args, follow, now)
             t2 = self.store.get_task(t["client_key"])
             msg = f"Guardado: {t['name']}, {RESULT_LABEL[result]}."
             if follow:
@@ -392,6 +464,8 @@ class Brain:
             if result == "no_contesto" and cat.client_msg and t2["attempts"] < 3:
                 msg += ("\nVuelve a llamarlo más tarde, a otra hora, y déjale mensaje de voz. Si quieres, mándale "
                         "también este texto:\n" + self._fill(cat.client_msg, t, author, today))
+            if reminder_txt:
+                msg += "\n" + reminder_txt
             return msg
 
         if name == "marcar_cancelado":
@@ -473,6 +547,68 @@ class Brain:
             return (f"Marcado como enviado: {n} cliente(s). Recuerda que estén en amarillo en la Dispute List."
                     if n else "No había nada pendiente en el listado.")
 
+        if name == "programar_recordatorio":
+            msg = (args.get("mensaje") or "").strip()
+            if not msg:
+                return "¿Qué quieres que diga el recordatorio?"
+            due = None
+            if args.get("en_minutos"):
+                due = now + timedelta(minutes=int(args["en_minutos"]))
+            elif args.get("fecha_hora"):
+                txt = args["fecha_hora"].strip()
+                try:
+                    if len(txt) <= 5:
+                        h, m = map(int, txt.split(":"))
+                        due = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                        if due <= now:
+                            due += timedelta(days=1)
+                    else:
+                        due = datetime.fromisoformat(txt.replace(" ", "T")).replace(tzinfo=now.tzinfo)
+                except ValueError:
+                    return "No entendí la hora. Dímela como 15:30 o 2026-12-02 09:00."
+            if not due:
+                return "¿Para cuándo? Dime en cuántos minutos o a qué hora."
+            if due <= now:
+                return "Esa hora ya pasó. Dime otra."
+            para = args.get("para", "angel")
+            rid = self.store.add_reminder(due, para, msg, author, now)
+            when = due.strftime("%H:%M") if due.date() == now.date() else due.strftime("%d/%m %H:%M")
+            return f"Listo (recordatorio #{rid}): a las {when} (hora RD) le escribo a {'Angel' if para == 'angel' else 'Luis'}: {msg}"
+
+        if name == "ver_recordatorios":
+            rems = self.store.pending_reminders()
+            if not rems:
+                return "No hay recordatorios programados."
+            return "\n".join(f"#{r['id']} · {r['due'][5:16].replace('T', ' ')} · para {r['target']}: {r['message']}"
+                             for r in rems)
+
+        if name == "cancelar_recordatorio":
+            ok = self.store.mark_reminder(int(args.get("numero", 0)), now, "cancelado")
+            return "Cancelado." if ok else "No encontré ese recordatorio pendiente."
+
+        if name == "ver_cobros":
+            from cobros import cobros_summary, row_text
+            rows = await self.cobros_cb() if self.cobros_cb else []
+            if not rows:
+                return "No pude leer la hoja Cobros en este momento."
+            if args.get("nombre"):
+                q = client_key(args["nombre"]).split()
+                found = [r for r in rows if all(w in client_key(r["name"]).split() for w in q)]
+                return "\n".join(f"- {row_text(r)} · estado: {r['estado'] or '?'}" for r in found) or \
+                    "No encontré a ese cliente en la hoja Cobros."
+            s = cobros_summary(rows)
+            filtro = args.get("filtro") or "todos"
+            groups = {"hoy": ["hoy"], "semana": ["hoy", "semana"], "atrasados": ["atrasados"],
+                      "verificar": ["verificar"], "todos": ["hoy", "semana", "atrasados", "verificar"]}[filtro]
+            titles = {"hoy": "Toca cobrar HOY", "semana": "Esta semana", "atrasados": "Atrasados",
+                      "verificar": "Por verificar / sin fecha"}
+            out = []
+            for g in groups:
+                if s[g]:
+                    out.append(f"{titles[g]} ({len(s[g])}):")
+                    out += [f"- {row_text(r)}" for r in s[g]]
+            return "\n".join(out) or "No hay nadie en ese grupo."
+
         if name == "registrar_resultados":
             entries = self.entries_cb() if self.entries_cb else {}
             pool = [{"client_key": k, "name": e.name} for k, e in entries.items()]
@@ -529,7 +665,7 @@ Eres {self.agent_name}, el asistente de operaciones de {self.company}, una empre
 
 Tu trabajo: que ningún cliente se quede trabado en ROJO en la Dispute List. Cuando un cliente está en rojo, el disputer no puede avanzar y el proceso se atrasa. Tú asignas las llamadas, das seguimiento y guardas lo que pasa con cada cliente.
 
-Hoy es {fecha_larga(now.date())} ({now.date().isoformat()}), hora de Chicago {now.strftime('%H:%M')}. Mandas el reporte a estas horas, de lunes a viernes: {self.report_times}.
+Hoy es {fecha_larga(now.date())} ({now.date().isoformat()}), hora de Angel (República Dominicana) {now.strftime('%H:%M')}. Mandas el reporte a estas horas, de lunes a viernes: {self.report_times}.
 
 Cómo trabajas:
 - Responde siempre en español, corto y claro, como un compañero de trabajo organizado. Nada de discursos.
@@ -561,7 +697,11 @@ CON CADA CLIENTE EN ROJO, ANGEL: 1) lo LLAMA (ya se les ha escrito antes), 2) si
 REFRESH: cada mañana le dices a quién le toca refresh (sacar resultados y entregárselos). Cuando Angel te diga qué salió, usa registrar_resultados y dale el mensaje corto para el cliente.
 PAGOS: otro agente lee los emails de Luis de madrugada y anota quién pagó, quién no y por qué método (Zelle, Stripe, tarjeta…). Esos pagos ya vienen en el reporte de la mañana; si alguien en rojo pagó, ya queda al día.
 SEGUIMIENTO DE LA DISPUTER: después de "listado enviado", el agente vigila la Dispute List: avisa cuando la disputer los pone en verde y cuando se quedan en amarillo varios días.
+LLAMADAS DE SEGUIMIENTO: si Angel dice que quedó en llamar a un cliente a una hora ("me dijo que la llame a las 3", "el jueves a las 6"), guárdalo con registrar_resultado y hora_seguimiento: el agente se lo recuerda solo a esa hora. Si alguien no contesta, el agente programa solo otro intento unas horas después.
+RECORDATORIOS: SÍ puedes escribir solo, a cualquier hora. Si Luis o Angel te piden "recuérdale a Angel en 30 minutos…" o "a las 3 dile…", usa programar_recordatorio: el sistema lo manda solo a esa hora, aunque nadie te escriba. Nunca digas que no puedes hacerlo.
+COBROS DE TODOS: con ver_cobros lees la hoja Cobros completa (todos los clientes, estén o no en la Dispute List): quién paga hoy, esta semana, quién está atrasado y cuánto.
 REUNIÓN SEMANAL: los viernes sale un resumen de la semana para la reunión de Luis con Angel (también se puede pedir con !semana).
+NOTAS DE VOZ: Angel y Luis pueden mandarte audios; llegan ya pasados a texto y marcados "(nota de voz)". Trátalos igual que un mensaje escrito. Si algo del audio no se entendió (un nombre, una fecha), pregunta antes de guardar.
 MENSAJES PARA CLIENTES: siempre súper cortos (2 frases), listos para WhatsApp.
 
 EL LISTADO DE LA DISPUTER LO DECIDE ANGEL: cuando un cliente queda listo entra al listado, pero Angel tiene la última palabra. Si dice que alguien no va, usa quitar_del_listado; si dice quién se va a someter, usa agregar_al_listado. Si a un cliente se le agregó algo (cuenta nueva) que NO se va a trabajar todavía, anótalo en no_trabajar con el nombre de la cuenta; cuando sí se vaya a trabajar, agrégalo en trabajar. Cuando Angel lo mande por WhatsApp, usa listado_enviado.
